@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Speech-to-Text</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;700;900&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
+</head>
+<body>
+    <div class="wrapper">
+        <header>
+            <h1>🎙️ Speech-to-Text</h1>
+            <p class="subtitle">Record or upload audio and get instant transcription</p>
+        </header>
+
+        <main class="grid">
+            <section class="card">
+                <h2><i class="fas fa-microphone"></i> Record</h2>
+                <button id="recordBtn"><i class="fas fa-circle"></i> Start</button>
+                <button id="stopBtn" disabled><i class="fas fa-square"></i> Stop</button>
+                <audio id="audioPlayback" controls></audio>
+                <a id="downloadLink" href="#" download="recorded_audio.webm"><i class="fas fa-download"></i> Save Recording</a>
+            </section>
+
+            <section class="card">
+                <h2><i class="fas fa-upload"></i> Upload</h2>
+                <form method="post" enctype="multipart/form-data">
+                    <label for="audio_file" class="upload-btn"><i class="fas fa-folder-open"></i> Choose Audio</label>
+                    <input type="file" id="audio_file" name="audio_file" accept="audio/*" required>
+                    <span id="file-name">No file chosen</span>
+                    <button type="submit"><i class="fas fa-rocket"></i> Transcribe</button>
+                </form>
+            </section>
+        </main>
+
+        {% if transcription %}
+        <section class="result fade-in">
+            <h2><i class="fas fa-check-circle"></i> Transcription</h2>
+            <p>{{ transcription }}</p>
+        </section>
+        {% endif %}
+    </div>
+
+<script>
+let mediaRecorder;
+let audioChunks = [];
+
+const recordBtn = document.getElementById("recordBtn");
+const stopBtn = document.getElementById("stopBtn");
+const audioPlayback = document.getElementById("audioPlayback");
+const downloadLink = document.getElementById("downloadLink");
+const fileInput = document.getElementById("audio_file");
+const fileNameSpan = document.getElementById("file-name");
+
+recordBtn.onclick = async () => {
+    try {
+        let stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        mediaRecorder = new MediaRecorder(stream);
+        mediaRecorder.start();
+        audioChunks = [];
+
+        mediaRecorder.ondataavailable = e => audioChunks.push(e.data);
+        mediaRecorder.onstop = () => {
+            const blob = new Blob(audioChunks, { type: 'audio/webm' });
+            audioPlayback.src = URL.createObjectURL(blob);
+            downloadLink.href = audioPlayback.src;
+        };
+
+        recordBtn.disabled = true;
+        stopBtn.disabled = false;
+    } catch (error) {
+        alert("Microphone access denied or unavailable.");
+    }
+};
+
+stopBtn.onclick = () => {
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+        mediaRecorder.stop();
+        recordBtn.disabled = false;
+        stopBtn.disabled = true;
+    }
+};
+
+fileInput.onchange = (event) => {
+    const file = event.target.files[0];
+    fileNameSpan.textContent = file ? file.name : "No file chosen";
+};
+</script>
+</body>
+</html>

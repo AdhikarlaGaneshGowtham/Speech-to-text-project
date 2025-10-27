@@ -1,0 +1,424 @@
+!pip install flask pyngrok transformers torchaudio soundfile
+
+
+!apt-get update && apt-get install ffmpeg -y
+
+
+!mkdir -p templates
+!mkdir -p static
+!mkdir -p uploads
+
+
+from flask import Flask, render_template, request
+import functools, os, subprocess, torch, torchaudio
+# from transformers import Wav2Vec2Processor, Wav2Vec2ForCTC
+import re
+import nltk
+from nltk.corpus import words, stopwords
+from markupsafe import Markup # Import Markup from markupsafe
+
+nltk.download('words')
+nltk.download('stopwords')
+
+common_words = set(stopwords.words("english"))
+english_words = set(words.words())
+
+app = Flask(__name__)
+UPLOAD_FOLDER = "uploads"
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+
+@functools.lru_cache(maxsize=1)
+def get_model():
+    from transformers import WhisperProcessor, WhisperForConditionalGeneration
+    processor = WhisperProcessor.from_pretrained("openai/whisper-small")
+    model = WhisperForConditionalGeneration.from_pretrained("openai/whisper-small")
+    return processor, model
+
+def underline_keywords(text):
+    def is_keyword(word):
+        if word.isupper():  # Abbreviations like AI, NLP
+            return True
+        w = word.lower()
+        return w not in common_words and w not in english_words
+    # Replace keywords with <span> tag
+    def replacer(match):
+        word = match.group(0)
+        return f'<span class="underline-keyword">{word}</span>' if is_keyword(word) else word
+
+    return Markup(re.sub(r'\b\w+\b', replacer, text))
+
+@app.route("/", methods=["GET", "POST"])
+def home():
+    transcription = ""
+    if request.method == "POST":
+        if "audio_file" in request.files:
+            file = request.files["audio_file"]
+            if file.filename != "":
+                original_path = os.path.join(UPLOAD_FOLDER, file.filename)
+                file.save(original_path)
+                wav_path = os.path.join(UPLOAD_FOLDER, "converted.wav")
+                try:
+                    subprocess.run([
+                        "ffmpeg", "-y", "-i", original_path,
+                        "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
+                        wav_path
+                    ], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+                    speech_array, _ = torchaudio.load(wav_path)
+                    processor, model = get_model()
+                    input_values = processor(
+                        speech_array.squeeze().numpy(),
+                        sampling_rate=16000,
+                        return_tensors="pt"
+                    ).input_values
+
+                    with torch.no_grad():
+                        logits = model(input_values).logits
+                    predicted_ids = torch.argmax(logits, dim=-1)
+                    transcription = processor.batch_decode(predicted_ids)[0]
+
+                    # Automatically underline keywords
+                    transcription = underline_keywords(transcription)
+
+                except Exception as e:
+                    transcription = f"❌ Error during transcription: {e}"
+
+    return render_template("index.html", transcription=transcription)
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=8000, debug=False, use_reloader=False)
+
+%%writefile app.py
+from flask import Flask, render_template, request
+import functools
+import os
+import subprocess
+import torch
+import torchaudio
+
+app = Flask(__name__)
+UPLOAD_FOLDER = "uploads"
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+
+# Lazy-load Whisper model
+@functools.lru_cache(maxsize=1)
+def get_model():
+    from transformers import WhisperProcessor, WhisperForConditionalGeneration
+    processor = WhisperProcessor.from_pretrained("openai/whisper-small")
+    model = WhisperForConditionalGeneration.from_pretrained("openai/whisper-small")
+    return processor, model
+
+@app.route("/", methods=["GET", "POST"])
+def home():
+    transcription = ""
+    if request.method == "POST":
+        if "audio_file" in request.files:
+            file = request.files["audio_file"]
+            if file.filename != "":
+                original_path = os.path.join(UPLOAD_FOLDER, file.filename)
+                file.save(original_path)
+
+                # Convert to 16kHz mono WAV using FFmpeg
+                wav_path = os.path.join(UPLOAD_FOLDER, "converted.wav")
+                try:
+                    subprocess.run([
+                        "ffmpeg", "-y", "-i", original_path,
+                        "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
+                        wav_path
+                    ], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+                    # Load audio with torchaudio
+                    speech_array, _ = torchaudio.load(wav_path)
+
+                    # Load Whisper model
+                    processor, model = get_model()
+                    input_features = processor(
+                        speech_array[0].numpy(),
+                        sampling_rate=16000,
+                        return_tensors="pt"
+                    ).input_features
+
+                    # Generate transcription (English)
+                    generated_ids = model.generate(
+                        input_features,
+                        forced_decoder_ids=processor.get_decoder_prompt_ids(language="english", task="transcribe")
+                    )
+                    transcription = processor.batch_decode(generated_ids, skip_special_tokens=True)[0]
+
+                except Exception as e:
+                    transcription = f"❌ Error during transcription: {e}"
+
+    return render_template("index.html", transcription=transcription)
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=8000, debug=False)
+
+
+%%writefile templates/index.html
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Speech-to-Text</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;700;900&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
+</head>
+<body>
+    <div class="wrapper">
+        <header>
+            <h1>🎙️ Speech-to-Text</h1>
+            <p class="subtitle">Record or upload audio and get instant transcription</p>
+        </header>
+
+        <main class="grid">
+            <section class="card">
+                <h2><i class="fas fa-microphone"></i> Record</h2>
+                <button id="recordBtn"><i class="fas fa-circle"></i> Start</button>
+                <button id="stopBtn" disabled><i class="fas fa-square"></i> Stop</button>
+                <audio id="audioPlayback" controls></audio>
+                <a id="downloadLink" href="#" download="recorded_audio.webm"><i class="fas fa-download"></i> Save Recording</a>
+            </section>
+
+            <section class="card">
+                <h2><i class="fas fa-upload"></i> Upload</h2>
+                <form method="post" enctype="multipart/form-data">
+                    <label for="audio_file" class="upload-btn"><i class="fas fa-folder-open"></i> Choose Audio</label>
+                    <input type="file" id="audio_file" name="audio_file" accept="audio/*" required>
+                    <span id="file-name">No file chosen</span>
+                    <button type="submit"><i class="fas fa-rocket"></i> Transcribe</button>
+                </form>
+            </section>
+        </main>
+
+        {% if transcription %}
+        <section class="result fade-in">
+            <h2><i class="fas fa-check-circle"></i> Transcription</h2>
+            <p>{{ transcription }}</p>
+        </section>
+        {% endif %}
+    </div>
+
+<script>
+let mediaRecorder;
+let audioChunks = [];
+
+const recordBtn = document.getElementById("recordBtn");
+const stopBtn = document.getElementById("stopBtn");
+const audioPlayback = document.getElementById("audioPlayback");
+const downloadLink = document.getElementById("downloadLink");
+const fileInput = document.getElementById("audio_file");
+const fileNameSpan = document.getElementById("file-name");
+
+recordBtn.onclick = async () => {
+    try {
+        let stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        mediaRecorder = new MediaRecorder(stream);
+        mediaRecorder.start();
+        audioChunks = [];
+
+        mediaRecorder.ondataavailable = e => audioChunks.push(e.data);
+        mediaRecorder.onstop = () => {
+            const blob = new Blob(audioChunks, { type: 'audio/webm' });
+            audioPlayback.src = URL.createObjectURL(blob);
+            downloadLink.href = audioPlayback.src;
+        };
+
+        recordBtn.disabled = true;
+        stopBtn.disabled = false;
+    } catch (error) {
+        alert("Microphone access denied or unavailable.");
+    }
+};
+
+stopBtn.onclick = () => {
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+        mediaRecorder.stop();
+        recordBtn.disabled = false;
+        stopBtn.disabled = true;
+    }
+};
+
+fileInput.onchange = (event) => {
+    const file = event.target.files[0];
+    fileNameSpan.textContent = file ? file.name : "No file chosen";
+};
+</script>
+</body>
+</html>
+
+
+%%writefile static/style.css
+/* Reset + Base */
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+    font-family: 'Poppins', sans-serif;
+    background: linear-gradient(-45deg, #1d2b64, #f8cdda, #283c86, #45a247);
+    background-size: 400% 400%;
+    animation: gradientBG 18s ease infinite;
+    color: #fff;
+    min-height: 100vh;
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+    padding: 40px;
+}
+@keyframes gradientBG {
+    0% { background-position: 0% 50%; }
+    50% { background-position: 100% 50%; }
+    100% { background-position: 0% 50%; }
+}
+
+/* Wrapper */
+.wrapper {
+
+    width: 100%;
+    max-width: 1000px;
+    background: rgba(255, 255, 255, 0.07);
+    backdrop-filter: blur(20px);
+    border-radius: 25px;
+    padding: 40px;
+    box-shadow: 0 20px 50px rgba(0,0,0,0.5);
+}
+
+/* Header */
+header {
+    text-align: center;
+    margin-bottom: 40px;
+}
+header h1 {
+    font-size: 2.8rem;
+    font-weight: 900;
+    text-shadow: 0 0 12px rgba(255,255,255,0.3);
+}
+.subtitle {
+    font-size: 1.1rem;
+    opacity: 0.85;
+    margin-top: 10px;
+}
+
+/* Grid Layout */
+.grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: 30px;
+}
+
+/* Cards */
+.card {
+    background: rgba(255, 255, 255, 0.1);
+    padding: 30px;
+    border-radius: 20px;
+    box-shadow: 0 10px 30px rgba(0,0,0,0.4);
+    transition: transform 0.3s ease, box-shadow 0.3s ease;
+}
+.card:hover {
+    transform: translateY(-6px) scale(1.02);
+    box-shadow: 0 15px 40px rgba(0,0,0,0.6);
+}
+.card h2 {
+    font-size: 1.5rem;
+    margin-bottom: 20px;
+    font-weight: 700;
+}
+
+/* Buttons */
+button, .upload-btn {
+    width: 100%;
+    padding: 14px;
+    margin: 10px 0;
+    border: none;
+    border-radius: 12px;
+    font-size: 1.1rem;
+    font-weight: 600;
+    cursor: pointer;
+    color: #fff;
+    background: linear-gradient(135deg, #ff416c, #ff4b2b);
+    transition: all 0.3s ease;
+}
+button:hover, .upload-btn:hover {
+    background: linear-gradient(135deg, #ff4b2b, #ff416c);
+    transform: translateY(-3px);
+    box-shadow: 0 8px 20px rgba(0,0,0,0.4);
+}
+button:disabled {
+    background: #666;
+    cursor: not-allowed;
+    box-shadow: none;
+}
+
+input[type="file"] { display: none; }
+#file-name {
+    display: block;
+    margin: 8px 0 15px;
+    font-size: 0.95rem;
+    font-style: italic;
+    opacity: 0.8;
+}
+
+/* Audio */
+audio {
+    width: 100%;
+    margin-top: 15px;
+    border-radius: 12px;
+    background: rgba(255,255,255,0.15);
+    padding: 8px;
+    box-shadow: 0 4px 15px rgba(0,0,0,0.3);
+}
+
+/* Result Box */
+.result {
+    margin-top: 40px;
+    padding: 30px;
+    border-radius: 20px;
+    background: rgba(0, 255, 127, 0.15);
+    border: 1px solid rgba(0,255,127,0.4);
+    box-shadow: 0 10px 30px rgba(0,0,0,0.4);
+}
+.result h2 {
+    font-size: 1.5rem;
+    margin-bottom: 15px;
+    color: #7CFC00;
+}
+.result p {
+    font-size: 1.2rem;
+    line-height: 1.8;
+}
+
+/* Animations */
+.fade-in {
+    animation: fadeInUp 0.8s ease both;
+}
+@keyframes fadeInUp {
+    from { opacity: 0; transform: translateY(20px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+
+
+# Kill any previous processes
+!pkill -f flask || echo "No flask running"
+!pkill -f ngrok || echo "No ngrok running"
+
+
+!lsof -i :8000
+
+
+!kill -9 1550  # here ID no shud be changed based on the above cell { PID 1949 }
+
+
+
+# Run Flask in the background
+!nohup python app.py > flask.log 2>&1 &
+
+
+# Start ngrok tunnel
+from pyngrok import ngrok, conf
+conf.get_default().auth_token = "32p6cLDMk75HSkUf3Orh4EkjXlT_4gJozRgfD1jdSmfjqNLXQ"
+
+public_url = ngrok.connect(8000)
+print("🌍 Public URL:", public_url)
+
+# Optional: check logs
+!sleep 3 && tail -n 20 flask.log
+
+
+
